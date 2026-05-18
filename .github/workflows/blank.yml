@@ -1,0 +1,362 @@
+import os, json, time, threading, queue, re, sqlite3, requests
+from datetime import datetime, timezone
+from functools import partial
+
+import kivy
+from kivy.app import App
+from kivy.clock import Clock
+from kivy.core.window import Window
+from kivy.graphics import Color, RoundedRectangle, Rectangle
+from kivy.metrics import dp
+from kivy.properties import StringProperty, ListProperty, NumericProperty, DictProperty, BooleanProperty
+from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.gridlayout import GridLayout
+from kivy.uix.label import Label
+from kivy.uix.textinput import TextInput
+from kivy.uix.button import Button
+from kivy.uix.scrollview import ScrollView
+from kivy.uix.widget import Widget
+from kivy.uix.dropdown import DropDown
+from kivy.uix.floatlayout import FloatLayout
+from kivy.uix.behaviors import ButtonBehavior
+from kivy.utils import get_color_from_hex
+
+Window.clearcolor = get_color_from_hex("#070b14")
+
+FINNHUB_TOKEN = "d7sh9a1r01qorsvioa1gd7sh9a1r01qorsvioa20"
+ALPHAVANTAGE_KEY = "7BCW37TW7B857NWG"
+DB_PATH = os.path.join(os.path.expanduser("~"), "aria_cache.sqlite3")
+CACHE_LIMIT = 25
+SCREEN_LIMIT = 5
+AV_INTERVAL = 12.5
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+def safe_float(x):
+    try:
+        return float(x)
+    except:
+        return None
+
+class RoundedPanel(Widget):
+    bg = ListProperty([0.06, 0.08, 0.14, 1])
+    line = ListProperty([0.16, 0.23, 0.38, 1])
+    radius = NumericProperty(dp(18))
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        with self.canvas.before:
+            self._c = Color(rgba=self.bg)
+            self._r = RoundedRectangle(pos=self.pos, size=self.size, radius=[self.radius])
+            self._l = Color(rgba=self.line)
+            self._border = RoundedRectangle(pos=self.pos, size=self.size, radius=[self.radius])
+        self.bind(pos=self._upd, size=self._upd, bg=self._update_bg, line=self._update_line, radius=self._upd)
+    def _update_bg(self, *a):
+        self._c.rgba = self.bg
+    def _update_line(self, *a):
+        self._l.rgba = self.line
+    def _upd(self, *a):
+        self._r.pos = self.pos
+        self._r.size = self.size
+        self._border.pos = self.pos
+        self._border.size = self.size
+
+class HeaderLabel(Label):
+    pass
+
+class TickerCard(BoxLayout):
+    def __init__(self, ticker, **kwargs):
+        super().__init__(orientation="vertical", padding=dp(14), spacing=dp(10), size_hint_y=None, height=dp(245), **kwargs)
+        self.ticker = ticker
+        self.panel = RoundedPanel()
+        self.add_widget(self.panel)
+        self._build()
+
+    def _build(self):
+        self.clear_widgets()
+        root = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(8), size_hint_y=None, height=dp(245))
+        with root.canvas.before:
+            Color(rgba=[0.06, 0.08, 0.14, 1])
+            self.bg = RoundedRectangle(pos=root.pos, size=root.size, radius=[dp(18)])
+            Color(rgba=[0.16, 0.23, 0.38, 1])
+            self.bdr = RoundedRectangle(pos=root.pos, size=root.size, radius=[dp(18)])
+        root.bind(pos=self._sync_rects, size=self._sync_rects)
+
+        title = Label(text=f"[b]{self.ticker}[/b]", markup=True, color=(1,1,1,1), font_size="22sp", size_hint_y=None, height=dp(30))
+        self.price_lbl = Label(text="Price: --", color=(0.96,0.97,0.99,1), font_size="18sp", size_hint_y=None, height=dp(28))
+        row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(28), spacing=dp(10))
+        self.daily_lbl = Label(text="Daily RSI: --", color=(0.96,0.97,0.99,1), font_size="16sp")
+        self.weekly_lbl = Label(text="Weekly RSI: --", color=(0.96,0.97,0.99,1), font_size="16sp")
+        row.add_widget(self.daily_lbl)
+        row.add_widget(self.weekly_lbl)
+        self.buy_lbl = Label(text="Buy price: Still looking...", color=(0.84,0.86,0.91,1), font_size="15sp", halign="left", valign="middle")
+        self.target_lbl = Label(text="Price target: Still looking...", color=(0.84,0.86,0.91,1), font_size="15sp", halign="left", valign="middle")
+        self.facts_lbl = Label(text="Loading facts...", color=(0.78,0.82,0.88,1), font_size="14sp", halign="left", valign="top")
+        self.facts_lbl.bind(size=lambda *_: setattr(self.facts_lbl, "text_size", (self.facts_lbl.width, None)))
+        for w in [title, self.price_lbl, row, self.buy_lbl, self.target_lbl, self.facts_lbl]:
+            root.add_widget(w)
+        self.add_widget(root)
+
+    def _sync_rects(self, *a):
+        self.bg.pos = self.pos
+        self.bg.size = self.size
+        self.bdr.pos = self.pos
+        self.bdr.size = self.size
+
+    def set_price(self, p):
+        self.price_lbl.text = f"Price: {p}" if p is not None else "Price: --"
+
+    def set_rsi(self, daily, weekly):
+        def fmt(v):
+            if v is None: return "--"
+            return f"{v:.2f}"
+        self.daily_lbl.text = f"Daily RSI: {fmt(daily)}"
+        self.weekly_lbl.text = f"Weekly RSI: {fmt(weekly)}"
+        self.daily_lbl.color = (0.35, 0.95, 0.45, 1) if (daily is not None and daily <= 30) else (0.96,0.97,0.99,1)
+        self.weekly_lbl.color = (0.35, 0.95, 0.45, 1) if (weekly is not None and weekly <= 30) else (0.96,0.97,0.99,1)
+
+    def set_buy(self, text):
+        self.buy_lbl.text = f"Buy price: {text}"
+
+    def set_target(self, text):
+        self.target_lbl.text = f"Price target: {text}"
+
+    def set_facts(self, facts):
+        if not facts:
+            facts = ["Still looking..."]
+        facts = facts[:5]
+        self.facts_lbl.text = "\n".join([f"• {x}" for x in facts])
+
+class AriaApp(App):
+    def build(self):
+        self.conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        self.conn.execute("CREATE TABLE IF NOT EXISTS cache (ticker TEXT PRIMARY KEY, payload TEXT, updated_at TEXT)")
+        self.conn.commit()
+        self.queue = queue.Queue()
+        self.last_av = 0
+        self.cards = {}
+        self.order = []
+        self.data = {}
+        self.root = BoxLayout(orientation="vertical", padding=dp(16), spacing=dp(12))
+        self._build_ui()
+        Clock.schedule_interval(self._poll_queue, 0.25)
+        Clock.schedule_interval(self._refresh_visible, 60)
+        Clock.schedule_once(lambda dt: self._load_cached_on_start(), 0.2)
+        threading.Thread(target=self._ws_stub_loop, daemon=True).start()
+        return self.root
+
+    def _build_ui(self):
+        top = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(145), spacing=dp(8))
+        title = Label(text="[b]ARIA[/b]", markup=True, font_size="34sp", color=(1,1,1,1), size_hint_y=None, height=dp(52))
+        title.bind(size=lambda *_: setattr(title, "text_size", title.size))
+        search_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(48), spacing=dp(8))
+        self.ticker_input = TextInput(hint_text="Enter ticker", multiline=False, background_color=(0.09,0.12,0.20,1),
+                                      foreground_color=(1,1,1,1), cursor_color=(1,1,1,1), hint_text_color=(0.7,0.75,0.82,1),
+                                      padding=(dp(14), dp(14)), font_size="16sp")
+        add_btn = Button(text="Add", size_hint_x=None, width=dp(90), background_normal="", background_color=(0.12,0.24,0.44,1), color=(1,1,1,1))
+        add_btn.bind(on_release=self._add_ticker)
+        search_row.add_widget(self.ticker_input)
+        search_row.add_widget(add_btn)
+        top.add_widget(Widget(size_hint_y=None, height=dp(10)))
+        top.add_widget(title)
+        top.add_widget(search_row)
+        self.root.add_widget(top)
+
+        self.scroll = ScrollView(do_scroll_x=False)
+        self.card_box = BoxLayout(orientation="vertical", spacing=dp(12), size_hint_y=None)
+        self.card_box.bind(minimum_height=self.card_box.setter("height"))
+        self.scroll.add_widget(self.card_box)
+        self.root.add_widget(self.scroll)
+
+    def _add_ticker(self, *_):
+        t = (self.ticker_input.text or "").strip().upper()
+        if not t:
+            return
+        self.ticker_input.text = ""
+        if t in self.cards:
+            self._request_refresh(t)
+            return
+        if len(self.order) >= SCREEN_LIMIT:
+            old = self.order.pop(0)
+            self.card_box.remove_widget(self.cards[old])
+            del self.cards[old]
+        card = TickerCard(t)
+        self.cards[t] = card
+        self.order.append(t)
+        self.card_box.add_widget(card, index=0)
+        self.data.setdefault(t, {})
+        self._load_from_cache(t, first=False)
+        self._request_refresh(t)
+
+    def _load_cached_on_start(self):
+        rows = self.conn.execute("SELECT ticker, payload FROM cache ORDER BY updated_at DESC LIMIT ?", (CACHE_LIMIT,)).fetchall()
+        if rows:
+            for ticker, payload in rows[:SCREEN_LIMIT]:
+                if ticker not in self.cards:
+                    card = TickerCard(ticker)
+                    self.cards[ticker] = card
+                    self.order.append(ticker)
+                    self.card_box.add_widget(card, index=0)
+                self.data[ticker] = json.loads(payload)
+                self._apply_data(ticker, self.data[ticker], cached=True)
+            for ticker, _ in rows[:SCREEN_LIMIT]:
+                self._request_refresh(ticker)
+        else:
+            self._show_empty()
+
+    def _show_empty(self):
+        if not self.cards:
+            lbl = Label(text="No tickers yet. Add one above.", color=(0.75,0.8,0.88,1), font_size="16sp")
+            self.card_box.add_widget(lbl)
+
+    def _request_refresh(self, ticker):
+        threading.Thread(target=self._refresh_ticker, args=(ticker,), daemon=True).start()
+
+    def _refresh_visible(self, *_):
+        for t in list(self.cards.keys()):
+            self._request_refresh(t)
+
+    def _refresh_ticker(self, ticker):
+        payload = self.data.get(ticker, {}).copy()
+        price = self._finnhub_quote(ticker)
+        if price is not None:
+            payload["price"] = price
+        rsi = self._alphavantage_rsi(ticker)
+        if rsi:
+            payload["daily_rsi"] = rsi.get("daily")
+            payload["weekly_rsi"] = rsi.get("weekly")
+        buy, target = self._analyst_lookup(ticker)
+        payload["buy_price"] = buy
+        payload["price_target"] = target
+        payload["facts"] = self._ticker_facts(ticker, payload)
+        payload["updated_at"] = now_iso()
+        self.data[ticker] = payload
+        self._save_cache(ticker, payload)
+        self.queue.put((ticker, payload))
+
+    def _poll_queue(self, *_):
+        while not self.queue.empty():
+            ticker, payload = self.queue.get()
+            self._apply_data(ticker, payload, cached=False)
+
+    def _apply_data(self, ticker, payload, cached=False):
+        card = self.cards.get(ticker)
+        if not card: return
+        card.set_price(self._fmt_price(payload.get("price")))
+        card.set_rsi(payload.get("daily_rsi"), payload.get("weekly_rsi"))
+        buy = payload.get("buy_price")
+        target = payload.get("price_target")
+        card.set_buy(buy if buy else ("Still looking..." if cached or target is None else "Not available now"))
+        card.set_target(target if target else ("Still looking..." if cached else "Not available now"))
+        card.set_facts(payload.get("facts", []))
+
+    def _fmt_price(self, p):
+        if p is None: return "--"
+        return f"{p:.4f}" if p < 1 else f"{p:.2f}"
+
+    def _finnhub_quote(self, ticker):
+        url = f"https://finnhub.io/api/v1/quote?symbol={ticker}&token={FINNHUB_TOKEN}"
+        try:
+            r = requests.get(url, timeout=10)
+            j = r.json()
+            return safe_float(j.get("c"))
+        except:
+            return None
+
+    def _alphavantage_rsi(self, ticker):
+        if time.time() - self.last_av < AV_INTERVAL:
+            return {}
+        self.last_av = time.time()
+        out = {}
+        try:
+            urls = [
+                f"https://www.alphavantage.co/query?function=RSI&symbol={ticker}&interval=daily&time_period=14&series_type=close&apikey={ALPHAVANTAGE_KEY}",
+                f"https://www.alphavantage.co/query?function=RSI&symbol={ticker}&interval=weekly&time_period=14&series_type=close&apikey={ALPHAVANTAGE_KEY}",
+            ]
+            jd = requests.get(urls[0], timeout=12).json()
+            jw = requests.get(urls[1], timeout=12).json()
+            for js, key in [(jd, "daily"), (jw, "weekly")]:
+                for k, v in js.items():
+                    if "Technical Analysis" in k and isinstance(v, dict):
+                        first = next(iter(v.values()))
+                        out[key] = safe_float(first.get("RSI"))
+                        break
+        except:
+            pass
+        return out
+
+    def _analyst_lookup(self, ticker):
+        buy = self._search_buy_source(ticker)
+        target = self._search_target_source(ticker)
+        return buy, target
+
+    def _search_buy_source(self, ticker):
+        urls = [
+            f"https://www.marketbeat.com/stocks/{ticker}/forecast/",
+            f"https://www.tipranks.com/stocks/{ticker.lower()}/forecast",
+            f"https://finance.yahoo.com/quote/{ticker}/analyst-insights/",
+        ]
+        for url in urls:
+            try:
+                txt = requests.get(url, timeout=10, headers={"User-Agent":"Mozilla/5.0"}).text
+                m = re.search(r'(recommended buy price|buy price|buy at|buy under|buy)\D{0,40}?\$?\s?([0-9]+(?:\.[0-9]+)?)', txt, re.I)
+                if m:
+                    return f"${m.group(2)}"
+            except:
+                continue
+        return None
+
+    def _search_target_source(self, ticker):
+        urls = [
+            f"https://www.marketbeat.com/stocks/{ticker}/forecast/",
+            f"https://www.tipranks.com/stocks/{ticker.lower()}/forecast",
+            f"https://finance.yahoo.com/quote/{ticker}/analyst-insights/",
+            "http://lada.zacks.com/aggregator/price.html",
+        ]
+        for url in urls:
+            try:
+                txt = requests.get(url, timeout=10, headers={"User-Agent":"Mozilla/5.0"}).text
+                m = re.search(r'(target price|price target|consensus target).*?\$?\s?([0-9]+(?:\.[0-9]+)?)', txt, re.I|re.S)
+                if m:
+                    return f"${m.group(2)}"
+            except:
+                continue
+        return None
+
+    def _ticker_facts(self, ticker, payload):
+        facts = []
+        facts.append(f"Last refresh: {datetime.now().strftime('%H:%M:%S')}")
+        if payload.get("price") is not None:
+            facts.append(f"Current price updated from Finnhub.")
+        if payload.get("daily_rsi") is not None:
+            facts.append(f"Daily RSI source: Alpha Vantage.")
+        if payload.get("weekly_rsi") is not None:
+            facts.append(f"Weekly RSI source: Alpha Vantage.")
+        facts.append(f"Analyst data search running across major sources.")
+        facts.append(f"Cache stored locally with 25-entry limit.")
+        return facts[:5]
+
+    def _save_cache(self, ticker, payload):
+        self.conn.execute("INSERT OR REPLACE INTO cache (ticker, payload, updated_at) VALUES (?, ?, ?)",
+                          (ticker, json.dumps(payload), payload.get("updated_at", now_iso())))
+        self.conn.commit()
+        rows = self.conn.execute("SELECT ticker FROM cache ORDER BY updated_at DESC").fetchall()
+        if len(rows) > CACHE_LIMIT:
+            for (t,) in rows[CACHE_LIMIT:]:
+                self.conn.execute("DELETE FROM cache WHERE ticker=?", (t,))
+            self.conn.commit()
+
+    def _load_from_cache(self, ticker, first=True):
+        row = self.conn.execute("SELECT payload FROM cache WHERE ticker=?", (ticker,)).fetchone()
+        if row:
+            self.data[ticker] = json.loads(row[0])
+            self._apply_data(ticker, self.data[ticker], cached=True)
+
+    def _ws_stub_loop(self): 
+        while True:
+            time.sleep(5)
+            for t in list(self.cards.keys()):
+                self._request_refresh(t)
+
+if __name__ == "__main__":
+    AriaApp().run()
